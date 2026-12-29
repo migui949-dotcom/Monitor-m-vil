@@ -5,6 +5,7 @@
 //!   PCM 48 kHz, s16le, estéreo, bloques de 10 ms (el formato que reproduce la app).
 //! · Las ventanas que están en el monitor de un móvil (MOVIL, MOVIL-2…) suenan en ese móvil; al volver
 //!   al PC, a la salida normal. Un solo enrutador para todos los móviles (si no, se pelearían).
+//!   Si se cambia la salida a mano, se respeta hasta que la ventana cambie de monitor.
 //! · Micrófono: fuente "Micrófono del móvil" (module-pipe-source) alimentada con lo que llega por el canal 3;
 //!   la del 1º siempre existe, la de los demás ("Micrófono de <móvil>") mientras están conectados.
 
@@ -216,23 +217,82 @@ fn ancestors(mut pid: u64) -> Vec<u64> {
     v
 }
 
-/// Cada 1,5 s: el sonido de las ventanas del monitor de cada móvil va a ese móvil.
-async fn router() {
-    let moved = Arc::new(Mutex::new(HashSet::<u64>::new()));
-    loop {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let moved = moved.clone();
-        let _ = tokio::task::spawn_blocking(move || route_once(&mut moved.lock().unwrap())).await;
+/// Lo que recuerda el enrutador entre vueltas, para distinguir lo que movió él de lo que cambió el usuario
+#[derive(Default)]
+struct RouterState {
+    /// sonidos que mandó el enrutador a un móvil
+    moved: HashSet<u64>,
+    /// programa (pid con ventana) → dónde le toca sonar: salida de un móvil, o None = PC
+    place: HashMap<u64, Option<String>>,
+    /// programa → salida elegida a mano (para sus sonidos nuevos: un navegador crea otro en cada vídeo)
+    choice: HashMap<u64, String>,
+    /// sonido ya colocado → salida en la que estaba en la última vuelta
+    seen: HashMap<u64, String>,
+}
+
+/// Salida de móvil, o None si es una del PC
+fn phone_place(sink: &str) -> Option<&str> {
+    Some(sink).filter(|s| is_phone_sink(s))
+}
+
+impl RouterState {
+    /// Apunta dónde le toca sonar a cada programa; devuelve los que han cambiado de sitio
+    /// (su elección a mano caduca)
+    fn set_places(&mut self, now: HashMap<u64, Option<String>>) -> HashSet<u64> {
+        let changed: HashSet<u64> = now.iter().filter(|(p, t)| self.place.get(p) != Some(t)).map(|(p, _)| *p).collect();
+        self.choice.retain(|p, _| now.contains_key(p) && !changed.contains(p));
+        self.place = now;
+        changed
+    }
+
+    /// Salida a la que hay que mover el sonido `idx` del programa `owner` (None = dejarlo donde está)
+    fn decide(&mut self, idx: u64, owner: u64, cur: &str, sinks: &HashSet<&str>) -> Option<String> {
+        if let Some(prev) = self.seen.get(&idx) {
+            // ya estaba colocado: si ahora está en otra salida, lo ha cambiado el usuario → se respeta
+            if prev != cur {
+                if phone_place(prev) != phone_place(cur) || self.choice.contains_key(&owner) {
+                    self.choice.insert(owner, cur.to_string());
+                }
+                self.seen.insert(idx, cur.to_string());
+            }
+            return None;
+        }
+        let want = self.place.get(&owner).cloned().flatten();
+        let choice = self.choice.get(&owner).filter(|c| sinks.contains(c.as_str())).cloned();
+        let ok = match &choice {
+            Some(c) => c == cur,
+            None => want.as_deref() == phone_place(cur),
+        };
+        if ok {
+            self.seen.insert(idx, cur.to_string());
+            return None;
+        }
+        // no se da por colocado hasta verlo en su sitio en la vuelta siguiente
+        Some(choice.or(want).unwrap_or_else(|| "@DEFAULT_SINK@".into()))
     }
 }
 
-fn route_once(moved: &mut HashSet<u64>) {
+/// Cada 1,5 s: el sonido de las ventanas del monitor de cada móvil va a ese móvil.
+async fn router() {
+    let state = Arc::new(Mutex::new(RouterState::default()));
+    loop {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let state = state.clone();
+        let _ = tokio::task::spawn_blocking(move || route_once(&mut state.lock().unwrap())).await;
+    }
+}
+
+fn route_once(state: &mut RouterState) {
     let routes = ROUTES.lock().unwrap().clone();
     if routes.is_empty() {
         return;
     }
     // id de monitor → salida de sonido del móvil (solo los monitores de móvil)
-    let mon_sink: HashMap<i64, String> = json(&["hyprctl", "monitors", "-j"]).iter()
+    let monitors = json(&["hyprctl", "monitors", "-j"]);
+    if monitors.is_empty() {
+        return; // hyprctl no ha contestado: no se toca nada (ni se olvida lo elegido a mano)
+    }
+    let mon_sink: HashMap<i64, String> = monitors.iter()
         .filter_map(|m| {
             let name = m["name"].as_str()?;
             let sink = routes.iter().find(|r| r.0 == name)?.1.clone();
@@ -254,38 +314,51 @@ fn route_once(moved: &mut HashSet<u64>) {
             }
         }
     }
+    // si ese programa tiene ventanas en el PC
+    // y en el móvil a la vez (un navegador con una ventana en cada sitio), no se sabe de cuál es
+    // el sonido → se queda en el PC (antes se iba entero al móvil)
+    let places: HashMap<u64, Option<String>> = on_pc.iter().map(|p| (*p, None))
+        .chain(on_phone.iter().filter(|(p, _)| !on_pc.contains(p)).map(|(p, s)| (*p, Some(s.clone()))))
+        .collect();
+    let changed = state.set_places(places);
     let sinks = json(&["pactl", "-f", "json", "list", "sinks"]);
     let sink_by_idx: HashMap<u64, String> = sinks.iter().filter_map(|s| Some((s["index"].as_u64()?, s["name"].as_str()?.to_string()))).collect();
     let cpid: HashMap<u64, u64> = json(&["pactl", "-f", "json", "list", "clients"])
         .iter()
         .filter_map(|c| Some((c["index"].as_u64()?, c["properties"]["application.process.id"].as_str()?.parse().ok()?)))
         .collect();
+    let names: HashSet<&str> = sink_by_idx.values().map(String::as_str).collect();
     let inputs = json(&["pactl", "-f", "json", "list", "sink-inputs"]);
     for si in &inputs {
         let (Some(idx), Some(sink)) = (si["index"].as_u64(), si["sink"].as_u64()) else { continue };
         let cur = sink_by_idx.get(&sink).cloned().unwrap_or_default();
         let pid = si["properties"]["application.process.id"].as_str().and_then(|p| p.parse().ok()).or_else(|| si["client"].as_u64().and_then(|c| cpid.get(&c).copied())).unwrap_or(0);
         let anc = if pid > 0 { ancestors(pid) } else { vec![] };
-        // el antepasado más cercano con ventana decide; si ese programa tiene ventanas en el PC
-        // y en el móvil a la vez (un navegador con una ventana en cada sitio), no se sabe de cuál es
-        // el sonido → se queda en el PC (antes se iba entero al móvil)
-        let owner = anc.iter().find(|p| on_phone.contains_key(p) || on_pc.contains(p));
-        let target = owner.filter(|p| !on_pc.contains(p)).and_then(|p| on_phone.get(p).cloned());
-        let pc = owner.map(|p| on_pc.contains(p)).unwrap_or(false);
-        match target {
-            Some(t) if t != cur => {
-                sh(&["pactl", "move-sink-input", &idx.to_string(), &t]);
-                moved.insert(idx);
+        // el antepasado más cercano con ventana decide
+        let owner = anc.iter().find(|p| state.place.contains_key(p)).copied();
+        let target = match owner {
+            Some(p) => {
+                if changed.contains(&p) {
+                    state.seen.remove(&idx); // la ventana ha cambiado de sitio: se vuelve a colocar
+                }
+                state.decide(idx, p, &cur, &names)
             }
-            None if is_phone_sink(&cur) && (pc || moved.contains(&idx)) => {
-                sh(&["pactl", "move-sink-input", &idx.to_string(), "@DEFAULT_SINK@"]);
-                moved.remove(&idx);
+            // ya no tiene ventana: si lo mandó aquí el enrutador, vuelve al PC
+            None if is_phone_sink(&cur) && state.moved.contains(&idx) => Some("@DEFAULT_SINK@".into()),
+            None => None,
+        };
+        if let Some(t) = target {
+            sh(&["pactl", "move-sink-input", &idx.to_string(), &t]);
+            if is_phone_sink(&t) {
+                state.moved.insert(idx);
+            } else {
+                state.moved.remove(&idx);
             }
-            _ => {}
         }
     }
     let live: HashSet<u64> = inputs.iter().filter_map(|s| s["index"].as_u64()).collect();
-    moved.retain(|i| live.contains(i));
+    state.moved.retain(|i| live.contains(i));
+    state.seen.retain(|i, _| live.contains(i));
 }
 
 // ───────────── Micrófono ─────────────
@@ -400,5 +473,51 @@ pub fn cleanup() {
         while let Some(m) = find_module(&name) {
             sh(&["pactl", "unload-module", &m.to_string()]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PC: &str = "qs_eq_sink";
+    const BRAVE: u64 = 100;
+
+    fn at(place: Option<&str>) -> HashMap<u64, Option<String>> {
+        HashMap::from([(BRAVE, place.map(String::from))])
+    }
+
+    #[test]
+    fn respeta_la_salida_elegida_a_mano() {
+        let sinks = HashSet::from([PC, SINK]);
+        let mut st = RouterState::default();
+        // ventana en el móvil: el sonido va al móvil y ahí se queda
+        st.set_places(at(Some(SINK)));
+        assert_eq!(st.decide(1, BRAVE, PC, &sinks).as_deref(), Some(SINK));
+        assert_eq!(st.decide(1, BRAVE, SINK, &sinks), None);
+        // el usuario lo pasa al PC: no se le devuelve
+        assert!(st.set_places(at(Some(SINK))).is_empty());
+        assert_eq!(st.decide(1, BRAVE, PC, &sinks), None);
+        assert_eq!(st.decide(1, BRAVE, PC, &sinks), None);
+        // otro sonido del mismo programa sigue la elección
+        assert_eq!(st.decide(2, BRAVE, SINK, &sinks).as_deref(), Some(PC));
+        assert_eq!(st.decide(2, BRAVE, PC, &sinks), None);
+        // la ventana va al PC y vuelve al móvil: automático otra vez
+        assert!(st.set_places(at(None)).contains(&BRAVE));
+        assert!(st.set_places(at(Some(SINK))).contains(&BRAVE));
+        st.seen.clear();
+        assert_eq!(st.decide(2, BRAVE, PC, &sinks).as_deref(), Some(SINK));
+    }
+
+    #[test]
+    fn ventana_en_el_pc() {
+        let sinks = HashSet::from([PC, SINK]);
+        let mut st = RouterState::default();
+        st.set_places(at(None));
+        // WirePlumber recordaba el móvil: vuelve al PC
+        assert_eq!(st.decide(1, BRAVE, SINK, &sinks).as_deref(), Some("@DEFAULT_SINK@"));
+        assert_eq!(st.decide(1, BRAVE, PC, &sinks), None);
+        // elegido a mano el móvil: se respeta
+        assert_eq!(st.decide(1, BRAVE, SINK, &sinks), None);
     }
 }
